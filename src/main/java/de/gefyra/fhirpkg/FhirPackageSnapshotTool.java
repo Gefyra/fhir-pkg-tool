@@ -7,6 +7,12 @@ import de.gefyra.fhirpkg.deps.CoordinateSelector;
 import de.gefyra.fhirpkg.deps.DependencyInputParser;
 import de.gefyra.fhirpkg.deps.KnownProblematicPackages;
 import de.gefyra.fhirpkg.json.JsonFieldExtractor;
+import de.gefyra.fhirpkg.pack.DependencyPinning;
+import de.gefyra.fhirpkg.pack.MergeIdentity;
+import de.gefyra.fhirpkg.pack.MergedPackageWriter;
+import de.gefyra.fhirpkg.pack.PackageTarballWriter;
+import de.gefyra.fhirpkg.pack.PackedPackage;
+import de.gefyra.fhirpkg.pack.SnapshotStep;
 import de.gefyra.fhirpkg.snapshot.SnapshotSupport;
 import java.io.IOException;
 import java.io.InputStream;
@@ -137,6 +143,14 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
   @Option(names = {"--debug"}, description = "Print stack traces for execution errors")
   boolean debug = false;
 
+  @Option(names = {"--pack"}, paramLabel = "<dir>",
+      description = "Write the resolved packages as upload-ready tarballs into <dir> instead of package folders: one <id>-<version>.tgz per package, every StructureDefinition with a snapshot, dependency versions pinned to the versions resolved in this run")
+  Path packDir;
+
+  @Option(names = {"--merge-as"}, paramLabel = "<name>@<version>",
+      description = "With --pack: merge the resolved packages (except the FHIR core package) into a single tarball with this package identity instead of one tarball per package")
+  String mergeAs;
+
   public static void main(String[] args) {
     System.out.println("FHIR Package Tool starting...");
     if (!hasDebugFlag(args)) {
@@ -173,6 +187,14 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
     Path effectiveCacheDir = effectiveOutDir;
 
     printConfiguration(effectiveOutDir, effectiveCacheDir);
+
+    MergeIdentity mergeIdentity;
+    try {
+      mergeIdentity = validatePackOptions();
+    } catch (IllegalArgumentException e) {
+      System.err.println("Error: " + e.getMessage());
+      return 2;
+    }
 
     int cacheSafetyExitCode = validateCacheSafetyIfNeeded(effectiveCacheDir);
     if (cacheSafetyExitCode != 0) {
@@ -222,6 +244,10 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
         knownCacheDirs);
     SnapshotSupport.SnapshotEngine snapshotEngine = SnapshotSupport.createSnapshotEngine(release,
         selectedFhirVersion, contextPkgs);
+
+    if (packDir != null) {
+      return writePackOutput(allPkgs, resolvedRequested, snapshotEngine, release, mergeIdentity);
+    }
 
     PackageStats packageStats = new PackageStats();
     if (profilesDir == null) {
@@ -661,6 +687,190 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
       }
     }
     return stats;
+  }
+
+  /**
+   * Checks the combination of the pack options before anything is loaded.
+   *
+   * @return the merge identity, or {@code null} for per-package output or no pack output at all
+   */
+  MergeIdentity validatePackOptions() {
+    if (mergeAs != null && packDir == null) {
+      throw new IllegalArgumentException("--merge-as needs --pack <dir> to say where to write.");
+    }
+    if (packDir == null) {
+      return null;
+    }
+    if (profilesDir != null) {
+      throw new IllegalArgumentException(
+          "--pack cannot be combined with --profiles-dir: local profiles are not part of a package.");
+    }
+    return mergeAs == null ? null : MergeIdentity.parse(mergeAs);
+  }
+
+  private int writePackOutput(List<NpmPackage> allPkgs, List<String> resolvedRequested,
+      SnapshotSupport.SnapshotEngine snapshotEngine, SnapshotSupport.FhirRelease release,
+      MergeIdentity mergeIdentity) throws IOException {
+    Path dir = packDir.toAbsolutePath().normalize();
+    Files.createDirectories(dir);
+    SnapshotStep step = (json, label) -> {
+      JsonFieldExtractor.ProfileFields fields = JsonFieldExtractor.extractProfileFields(json);
+      String result = snapshotEngine.generateSnapshot(json, pretty, fields.url(), fields.name());
+      if (debug) {
+        System.out.printf(Locale.ROOT, "Generated snapshot: %s%n", label);
+      }
+      return result;
+    };
+
+    List<String> warnings = new ArrayList<>(requestedVersionWarnings(allPkgs, resolvedRequested));
+    List<String> missingDependencies = new ArrayList<>();
+    List<PackedPackage> written;
+
+    System.out.println();
+    if (mergeIdentity == null) {
+      written = new PackageTarballWriter(step, forceSnapshot).writeAll(allPkgs, dir);
+      for (PackedPackage p : written) {
+        for (DependencyPinning.Change c : p.dependencyChanges()) {
+          if (c.outcome() == DependencyPinning.Outcome.VERSION_CONFLICT) {
+            warnings.add(p.coordinate() + ": dependency " + c.describe());
+          } else if (c.outcome() == DependencyPinning.Outcome.MISSING) {
+            missingDependencies.add(p.coordinate() + ": dependency " + c.describe());
+          }
+        }
+      }
+      System.out.printf(Locale.ROOT, "Packed %d package(s) into %s:%n", written.size(), dir);
+      for (PackedPackage p : written) {
+        printPackedPackage(p);
+        for (DependencyPinning.Change c : p.dependencyChanges()) {
+          if (c.outcome() == DependencyPinning.Outcome.PINNED) {
+            System.out.println("      pinned " + c.describe());
+          }
+        }
+      }
+    } else {
+      SnapshotSupport.CoreCoordinate core = SnapshotSupport.coreCoordinate(release);
+      String coreVersion = allPkgs.stream().filter(p -> core.id().equals(p.name()))
+          .map(NpmPackage::version).findFirst().orElse(core.version());
+      MergedPackageWriter.Result result;
+      try {
+        MergedPackageWriter writer = new MergedPackageWriter(step, forceSnapshot,
+            "fhir-pkg-tool " + BuildVersion.current());
+        result = writer.write(allPkgs, mergeIdentity, core.id(), coreVersion, coreVersion, dir);
+      } catch (IllegalArgumentException e) {
+        System.err.println("Error: " + e.getMessage());
+        return 2;
+      }
+      warnings.addAll(result.versionConflicts());
+      missingDependencies.addAll(result.missingDependencies());
+      if (!result.conflicts().isEmpty()) {
+        printWarnings(warnings);
+        System.err.printf(Locale.ROOT,
+            "Error: %d canonical URL(s) occur in more than one package with different content under the same version; nothing was written:%n",
+            result.conflicts().size());
+        for (MergedPackageWriter.CanonicalConflict c : result.conflicts()) {
+          System.err.println("  " + c.url());
+          c.occurrences().forEach(o -> System.err.println("    - " + o));
+        }
+        return 8;
+      }
+      written = List.of(result.written());
+      System.out.printf(Locale.ROOT, "Merged %d package(s) into %s:%n", result.sources().size(),
+          dir);
+      printPackedPackage(result.written());
+      System.out.println("      merged: " + String.join(", ", result.sources()));
+      if (!result.excluded().isEmpty()) {
+        System.out.println("      not merged (declared as dependency): "
+            + String.join(", ", result.excluded()));
+      }
+      if (!result.duplicates().isEmpty()) {
+        System.out.printf(Locale.ROOT,
+            "      %d canonical URL(s) occurred in more than one package with equal content and were written once (see other/%s)%n",
+            result.duplicates().size(), MergedPackageWriter.MANIFEST_FILE);
+      }
+      if (!result.renamed().isEmpty()) {
+        System.out.printf(Locale.ROOT, "      %d file(s) renamed to avoid name clashes%n",
+            result.renamed().size());
+      }
+      if (!result.differentVersions().isEmpty()) {
+        System.err.printf(Locale.ROOT,
+            "Warning: %d canonical URL(s) occur in more than one package in different versions; all versions were merged:%n",
+            result.differentVersions().size());
+        for (MergedPackageWriter.CanonicalConflict c : result.differentVersions()) {
+          System.err.println("  " + c.url());
+          c.occurrences().forEach(o -> System.err.println("    - " + o));
+        }
+      }
+    }
+
+    printWarnings(warnings);
+    if (!missingDependencies.isEmpty()) {
+      System.err.printf(Locale.ROOT,
+          "%s: %d dependency(ies) are not part of the output, so a consumer without network access cannot resolve them:%n",
+          skipDependencies ? "Warning" : "Error", missingDependencies.size());
+      missingDependencies.forEach(m -> System.err.println("  - " + m));
+    }
+
+    List<String> withoutSnapshot = new ArrayList<>();
+    int snapshotFailures = 0;
+    for (PackedPackage p : written) {
+      withoutSnapshot.addAll(p.withoutSnapshot());
+      snapshotFailures += p.snapshotFailures();
+    }
+    if (!withoutSnapshot.isEmpty() || snapshotFailures > 0) {
+      System.err.printf(Locale.ROOT,
+          "%s: %d StructureDefinition(s) written without a snapshot, %d snapshot generation(s) failed%s%n",
+          ignoreSnapshotErrors ? "Warning" : "Error", withoutSnapshot.size(), snapshotFailures,
+          ignoreSnapshotErrors ? " (ignored due to --ignore-snapshot-errors)" : ":");
+      withoutSnapshot.forEach(s -> System.err.println("  - " + s));
+      if (!ignoreSnapshotErrors) {
+        return 6;
+      }
+    }
+    if (!missingDependencies.isEmpty() && !skipDependencies) {
+      return 7;
+    }
+    return 0;
+  }
+
+  private static void printPackedPackage(PackedPackage p) {
+    System.out.printf(Locale.ROOT, "  %s  %s%n", p.file().file().getFileName(), p.coordinate());
+    System.out.printf(Locale.ROOT,
+        "      %d StructureDefinition(s), %d snapshot(s) generated, %d without snapshot; %d bytes, sha256 %s%n",
+        p.structureDefinitions(), p.snapshotsGenerated(), p.withoutSnapshot().size(),
+        p.file().size(), p.file().sha256());
+  }
+
+  private static void printWarnings(List<String> warnings) {
+    if (warnings.isEmpty()) {
+      return;
+    }
+    System.err.printf(Locale.ROOT,
+        "Warning: %d package version(s) differ from what was declared; the output contains one version per package id:%n",
+        warnings.size());
+    warnings.forEach(w -> System.err.println("  - " + w));
+  }
+
+  /**
+   * Requested coordinates that are not what ended up in the closure, e.g. because a local tarball
+   * with the same id but another version took precedence.
+   */
+  static List<String> requestedVersionWarnings(List<NpmPackage> closure,
+      List<String> resolvedRequested) {
+    Map<String, String> versions = PackageTarballWriter.versionsByName(closure);
+    List<String> out = new ArrayList<>();
+    for (String coord : resolvedRequested) {
+      int at = coord.indexOf('@');
+      if (at < 0) {
+        continue;
+      }
+      String name = coord.substring(0, at);
+      String version = coord.substring(at + 1);
+      String have = versions.get(name);
+      if (have != null && Boolean.FALSE.equals(DependencyPinning.satisfies(version, have))) {
+        out.add("requested " + coord + ", the output contains " + name + "#" + have);
+      }
+    }
+    return out;
   }
 
   // Compatibility wrappers for tests and existing callers.
