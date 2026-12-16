@@ -3,9 +3,11 @@ package de.gefyra.fhirpkg.pack;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.hl7.fhir.utilities.npm.NpmPackage;
 import org.hl7.fhir.utilities.npm.NpmPackageIndexBuilder;
 
@@ -16,7 +18,8 @@ import org.hl7.fhir.utilities.npm.NpmPackageIndexBuilder;
  * differ from the published file: every StructureDefinition in {@code package/} carries a snapshot,
  * the dependency versions in {@code package.json} name the versions that are part of the output
  * (see {@link DependencyPinning}), and each folder's {@code .index.json} is rebuilt from the
- * written files so it cannot disagree with them.
+ * written files so it cannot disagree with them. A file whose name the HL7 library refuses in a
+ * tarball is renamed (see {@link EntryNames}).
  */
 public final class PackageTarballWriter {
 
@@ -40,7 +43,7 @@ public final class PackageTarballWriter {
   /** Writes one tarball per package of {@code closure} into {@code dir}, in closure order. */
   public List<PackedPackage> writeAll(List<NpmPackage> closure, Path dir) throws IOException {
     Map<String, String> available = versionsByName(closure);
-    List<PackedPackage> written = new java.util.ArrayList<>();
+    List<PackedPackage> written = new ArrayList<>();
     for (NpmPackage p : closure) {
       written.add(write(p, available, dir.resolve(PackedPackage.fileName(p.name(), p.version()))));
     }
@@ -62,16 +65,31 @@ public final class PackageTarballWriter {
 
     SnapshotPass pass = new SnapshotPass(snapshots, forceSnapshot);
     String coordinate = pkg.name() + "#" + pkg.version();
+    List<String> renamed = new ArrayList<>();
     PackageTarball.Written file;
     try (PackageTarball tgz = PackageTarball.create(target)) {
       tgz.add("package/" + PackageFolders.PACKAGE_JSON, writtenPackageJson);
       for (PackageFolders.Folder folder : PackageFolders.of(pkg)) {
+        String tarPath = folder.tarPath();
+        if (EntryNames.isRefused(tarPath)) {
+          tarPath = EntryNames.collapseDots(tarPath);
+          renamed.add(coordinate + "/" + folder.tarPath() + "/ -> " + tarPath + "/");
+        }
+        // Original name -> written name, written in the order of the written names.
+        Map<String, String> names = EntryNames.forFolder(folder.files());
+        TreeMap<String, String> byWrittenName = new TreeMap<>();
+        names.forEach((original, written) -> byWrittenName.put(written, original));
+
         NpmPackageIndexBuilder index = new NpmPackageIndexBuilder();
         index.start(null);
-        for (String name : folder.files()) {
+        for (Map.Entry<String, String> e : byWrittenName.entrySet()) {
+          String name = e.getValue();
           byte[] content = folder.read(name);
           if (content == null) {
             continue;
+          }
+          if (!name.equals(e.getKey())) {
+            renamed.add(coordinate + "/" + folder.tarPath() + "/" + name + " -> " + e.getKey());
           }
           if (folder.isPackageRoot() && name.endsWith(".json")) {
             ResourceInfo info = ResourceInfo.read(content);
@@ -79,19 +97,22 @@ public final class PackageTarballWriter {
               content = pass.process(coordinate + "/" + name, content, info);
             }
           }
-          index.seeFile(name, content);
-          tgz.add(folder.tarPath() + "/" + name, content);
+          index.seeFile(e.getKey(), content);
+          tgz.add(tarPath + "/" + e.getKey(), content);
         }
-        tgz.add(folder.tarPath() + "/" + PackageFolders.INDEX_JSON,
+        tgz.add(tarPath + "/" + PackageFolders.INDEX_JSON,
             index.build().getBytes(StandardCharsets.UTF_8));
         byte[] oids = folder.read(PackageFolders.OIDS_JSON);
-        if (oids != null) {
-          tgz.add(folder.tarPath() + "/" + PackageFolders.OIDS_JSON, oids);
+        // An OID index names files; once a file of the folder was renamed it may point nowhere.
+        if (oids != null && names.entrySet().stream()
+            .allMatch(n -> n.getKey().equals(n.getValue()))) {
+          tgz.add(tarPath + "/" + PackageFolders.OIDS_JSON, oids);
         }
       }
       file = tgz.finish();
     }
     return new PackedPackage(pkg.name(), pkg.version(), file, pass.structureDefinitions,
-        pass.generated, pass.failed, List.copyOf(pass.withoutSnapshot), pinning.changes());
+        pass.generated, pass.failed, List.copyOf(pass.withoutSnapshot), pinning.changes(),
+        List.copyOf(renamed));
   }
 }

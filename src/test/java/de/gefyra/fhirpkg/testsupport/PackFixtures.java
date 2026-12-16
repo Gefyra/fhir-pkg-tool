@@ -123,6 +123,22 @@ public final class PackFixtures {
     }
   }
 
+  /**
+   * Writes the files to {@code dir/package/} and loads the folder the way the package cache does.
+   * Unlike {@link #load}, this accepts file names the tarball reader refuses.
+   */
+  public static NpmPackage loadFromFolder(Path dir, String packageJson, Map<String, String> files)
+      throws IOException {
+    Path pkg = Files.createDirectories(dir.resolve("package"));
+    Files.writeString(pkg.resolve("package.json"), packageJson, StandardCharsets.UTF_8);
+    for (Map.Entry<String, String> f : files.entrySet()) {
+      Path target = pkg.resolve(f.getKey());
+      Files.createDirectories(target.getParent());
+      Files.writeString(target, f.getValue(), StandardCharsets.UTF_8);
+    }
+    return NpmPackage.fromFolder(dir.toString());
+  }
+
   /** The entries of a {@code .tgz} in archive order, path to content. */
   public static Map<String, byte[]> entries(Path tgz) throws IOException {
     Map<String, byte[]> out = new LinkedHashMap<>();

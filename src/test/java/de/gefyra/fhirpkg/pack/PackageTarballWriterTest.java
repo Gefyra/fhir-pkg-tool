@@ -149,6 +149,43 @@ class PackageTarballWriterTest {
     assertTrue(Files.isRegularFile(dir.resolve("upload").resolve("de.example.base-4.0.3.tgz")));
   }
 
+  @Test
+  void renamesFilesWhoseNameTheHl7ReaderRefuses(@TempDir Path dir) throws Exception {
+    // Loaded from a folder, as the package cache hands it out: the cache accepts the name.
+    NpmPackage pkg = PackFixtures.loadFromFolder(dir.resolve("src"),
+        PackFixtures.packageJson("de.example.guide", "1.0.0"),
+        Map.of("example-implementationguide-1.x..json",
+            "{\"resourceType\":\"ImplementationGuide\",\"id\":\"guide\","
+                + "\"url\":\"http://example.org/fhir/ImplementationGuide/guide\"}",
+            "StructureDefinition-DemoPatient.json", PackFixtures.patientProfile("DemoPatient")));
+
+    PackedPackage packed = new PackageTarballWriter(FAKE_SNAPSHOT, false)
+        .write(pkg, Map.of(), dir.resolve("out.tgz"));
+
+    assertEquals(List.of("de.example.guide#1.0.0/package/example-implementationguide-1.x..json"
+        + " -> example-implementationguide-1.x.json"), packed.renamedEntries());
+    Map<String, byte[]> entries = PackFixtures.entries(packed.file().file());
+    assertTrue(entries.keySet().stream().noneMatch(EntryNames::isRefused), entries.keySet().toString());
+    // The HL7 reader that refused the original name accepts the tarball, and the rebuilt index
+    // names the renamed file.
+    try (InputStream in = Files.newInputStream(packed.file().file())) {
+      NpmPackage reloaded = NpmPackage.fromPackage(in);
+      assertEquals(List.of("example-implementationguide-1.x.json"),
+          reloaded.listResources("ImplementationGuide"));
+    }
+  }
+
+  @Test
+  void renamingNeverClashesWithAnExistingName() {
+    Map<String, String> names = EntryNames.forFolder(
+        List.of("a..json", "a.json", "b...c..json", "plain.json"));
+
+    assertEquals("a-2.json", names.get("a..json"));
+    assertEquals("a.json", names.get("a.json"));
+    assertEquals("b.c.json", names.get("b...c..json"));
+    assertEquals("plain.json", names.get("plain.json"));
+  }
+
   private static NpmPackage profilesPackage(Path dir, String baseVersion) throws Exception {
     return PackFixtures.load(dir,
         PackFixtures.packageJson("de.example.profiles", "4.0.3", "hl7.fhir.r4.core", "4.0.1",

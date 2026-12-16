@@ -176,6 +176,23 @@ class MergedPackageWriterTest {
   }
 
   @Test
+  void renamesFilesWhoseNameTheHl7ReaderRefuses(@TempDir Path dir) throws Exception {
+    List<NpmPackage> closure = List.of(PackFixtures.loadFromFolder(dir.resolve("a"),
+        PackFixtures.packageJson("a.pkg", "1.0.0"),
+        Map.of("CodeSystem-colors-1.x..json", PackFixtures.codeSystem(CS_URL, "1.0.0", "A"))));
+
+    MergedPackageWriter.Result result = writer().write(closure, IDENTITY, "hl7.fhir.r4.core",
+        "4.0.1", "4.0.1", dir.resolve("out"));
+
+    assertEquals(List.of("a.pkg#1.0.0/CodeSystem-colors-1.x..json -> CodeSystem-colors-1.x.json"),
+        result.written().renamedEntries());
+    try (InputStream in = Files.newInputStream(result.written().file().file())) {
+      assertEquals(List.of("CodeSystem-colors-1.x.json"),
+          NpmPackage.fromPackage(in).listResources("CodeSystem"));
+    }
+  }
+
+  @Test
   void refusesIdentityOfAPackageInTheClosure(@TempDir Path dir) throws Exception {
     List<NpmPackage> closure = closure(dir);
     MergeIdentity reused = new MergeIdentity("de.example.base", "9.9.9");

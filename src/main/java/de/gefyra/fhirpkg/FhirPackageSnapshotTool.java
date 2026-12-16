@@ -821,6 +821,14 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
     }
 
     printWarnings(warnings);
+    List<String> renamedEntries = new ArrayList<>();
+    written.forEach(p -> renamedEntries.addAll(p.renamedEntries()));
+    if (!renamedEntries.isEmpty()) {
+      System.err.printf(Locale.ROOT,
+          "Warning: %d file(s) renamed because their name contains \"..\", which the HL7 package reader refuses in a tarball:%n",
+          renamedEntries.size());
+      renamedEntries.forEach(r -> System.err.println("  - " + r));
+    }
     if (!missingDependencies.isEmpty()) {
       System.err.printf(Locale.ROOT,
           "%s: %d dependency(ies) are not part of the output, so a consumer without network access cannot resolve them:%n",

@@ -213,18 +213,24 @@ public final class MergedPackageWriter {
     Map<String, Candidate> byFileName = new java.util.TreeMap<>();
     Set<String> taken = new HashSet<>();
     List<String> renamed = new ArrayList<>();
+    List<String> refusedNames = new ArrayList<>();
     for (Candidate c : candidates) {
       if (dropped.contains(c)) {
         continue;
       }
       String name = c.file();
+      boolean refused = EntryNames.isRefused(name);
+      if (refused) {
+        name = EntryNames.collapseDots(name);
+      }
       if (!taken.add(name.toLowerCase(Locale.ROOT))) {
-        String base = c.source().name() + "-" + c.file();
-        name = base;
-        for (int i = 2; !taken.add(name.toLowerCase(Locale.ROOT)); i++) {
-          name = base.substring(0, base.length() - ".json".length()) + "-" + i + ".json";
-        }
+        name = EntryNames.unique(c.source().name() + "-" + name, taken);
+      }
+      if (!name.equals(c.file())) {
         renamed.add(c.location() + " -> " + name);
+        if (refused) {
+          refusedNames.add(c.location() + " -> " + name);
+        }
       }
       byFileName.put(name, c);
     }
@@ -264,7 +270,7 @@ public final class MergedPackageWriter {
 
     PackedPackage written = new PackedPackage(identity.name(), identity.version(), file,
         pass.structureDefinitions, pass.generated, pass.failed,
-        List.copyOf(pass.withoutSnapshot), List.of());
+        List.copyOf(pass.withoutSnapshot), List.of(), List.copyOf(refusedNames));
     return new Result(written, sourceCoordinates, excluded, conflicts, versions, duplicates,
         versionConflicts, missing, renamed, skipped[0], notReachable);
   }
