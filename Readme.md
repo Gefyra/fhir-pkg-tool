@@ -183,7 +183,9 @@ java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload \
   --merge-as example.ips.validation@1.0.0
 ```
 The tarballs can be handed to a tool that runs without network access, e.g.
-`java -jar validator_cli.jar -ig ./upload/hl7.fhir.uv.ips-1.1.0.tgz -ig ./upload/hl7.terminology.r4-5.0.0.tgz ...`.
+`java -jar validator_cli.jar -ig ./upload/fhir.dicom-2022.4.20221006.tgz -ig ./upload/hl7.terminology.r4-5.0.0.tgz -ig ./upload/hl7.fhir.uv.ips-1.1.0.tgz ...`.
+The validator resolves the dependencies of a package as soon as it loads it, so dependencies have
+to come first; the run prints the files in that order.
 See [Pack Output](#pack-output) for what they contain and which checks a run makes.
 
 ## Output Layout
@@ -213,7 +215,9 @@ Such a consumer has three requirements that published packages often do not meet
 and all other options work as without `--pack`. `--pack` cannot be combined with `--profiles-dir`.
 Existing files in `<dir>` with the same name are replaced; a tarball is written to a temporary
 file first, so an aborted run never leaves a truncated one behind. The run ends with a summary
-listing each written file with its `<id>#<version>`, size and SHA-256.
+listing each written file with its `<id>#<version>`, size and SHA-256, followed (per-package
+output) by the files in an order where every package comes after its dependencies, which is the
+order the HL7 validator needs for `-ig` without network access.
 
 ### One tarball per package
 

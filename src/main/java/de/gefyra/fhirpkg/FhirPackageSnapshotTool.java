@@ -759,6 +759,10 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
           }
         }
       }
+      System.out.println("Load order, dependencies first (e.g. for validator_cli -ig):");
+      for (PackedPackage p : PackageTarballWriter.dependencyOrder(written)) {
+        System.out.println("  " + p.file().file().getFileName());
+      }
     } else {
       SnapshotSupport.CoreCoordinate core = SnapshotSupport.coreCoordinate(release);
       String coreVersion = allPkgs.stream().filter(p -> core.id().equals(p.name()))

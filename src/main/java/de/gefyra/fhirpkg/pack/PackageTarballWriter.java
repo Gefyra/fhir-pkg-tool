@@ -4,9 +4,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import org.hl7.fhir.utilities.npm.NpmPackage;
 import org.hl7.fhir.utilities.npm.NpmPackageIndexBuilder;
@@ -38,6 +40,37 @@ public final class PackageTarballWriter {
       versions.putIfAbsent(p.name(), p.version());
     }
     return versions;
+  }
+
+  /**
+   * {@code packed} ordered so that every package comes after the packages it depends on. The HL7
+   * validator resolves the dependencies of an {@code -ig} package as soon as it loads it, so offline
+   * the files have to be given in this order. Otherwise the input order is kept; a dependency cycle
+   * is broken where it is met.
+   */
+  public static List<PackedPackage> dependencyOrder(List<PackedPackage> packed) {
+    Map<String, PackedPackage> byName = new LinkedHashMap<>();
+    packed.forEach(p -> byName.putIfAbsent(p.name(), p));
+    List<PackedPackage> ordered = new ArrayList<>();
+    Set<String> visited = new HashSet<>();
+    for (PackedPackage p : packed) {
+      visit(p, byName, visited, ordered);
+    }
+    return ordered;
+  }
+
+  private static void visit(PackedPackage p, Map<String, PackedPackage> byName,
+      Set<String> visited, List<PackedPackage> ordered) {
+    if (!visited.add(p.name())) {
+      return;
+    }
+    for (DependencyPinning.Change c : p.dependencyChanges()) {
+      PackedPackage dep = byName.get(c.dependency());
+      if (dep != null) {
+        visit(dep, byName, visited, ordered);
+      }
+    }
+    ordered.add(p);
   }
 
   /** Writes one tarball per package of {@code closure} into {@code dir}, in closure order. */

@@ -150,6 +150,21 @@ class PackageTarballWriterTest {
   }
 
   @Test
+  void dependencyOrderPutsDependenciesFirst(@TempDir Path dir) throws Exception {
+    NpmPackage profiles = profilesPackage(dir, "4.0.x");
+    NpmPackage base = PackFixtures.load(dir,
+        PackFixtures.packageJson("de.example.base", "4.0.3", "hl7.fhir.r4.core", "4.0.1"), Map.of());
+    NpmPackage core = PackFixtures.load(dir, PackFixtures.packageJson("hl7.fhir.r4.core", "4.0.1"),
+        Map.of());
+
+    List<PackedPackage> packed = new PackageTarballWriter(FAKE_SNAPSHOT, false)
+        .writeAll(List.of(profiles, base, core), dir.resolve("upload"));
+
+    assertEquals(List.of("hl7.fhir.r4.core", "de.example.base", "de.example.profiles"),
+        PackageTarballWriter.dependencyOrder(packed).stream().map(PackedPackage::name).toList());
+  }
+
+  @Test
   void renamesFilesWhoseNameTheHl7ReaderRefuses(@TempDir Path dir) throws Exception {
     // Loaded from a folder, as the package cache hands it out: the cache accepts the name.
     NpmPackage pkg = PackFixtures.loadFromFolder(dir.resolve("src"),
