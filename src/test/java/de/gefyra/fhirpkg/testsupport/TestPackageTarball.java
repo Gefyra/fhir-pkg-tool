@@ -41,7 +41,15 @@ public final class TestPackageTarball {
     String packageJson = "{\"name\":\"" + name + "\",\"version\":\"" + version
         + "\",\"fhirVersions\":[\"4.0.1\"],\"type\":\"fhir.ig\","
         + "\"canonical\":\"http://example.org/demo\",\"dependencies\":{}}";
+    return writeWithPackageJson(target, packageJson, resources);
+  }
 
+  /**
+   * Writes a tarball with the given {@code package.json}. Resource keys are paths below
+   * {@code package/}, e.g. {@code StructureDefinition-a.json} or {@code example/Patient-a.json}.
+   */
+  public static Path writeWithPackageJson(Path target, String packageJson,
+      Map<String, String> resources) throws IOException {
     try (OutputStream fileOut = Files.newOutputStream(target);
         GZIPOutputStream gzip = new GZIPOutputStream(fileOut);
         TarArchiveOutputStream tar = new TarArchiveOutputStream(gzip)) {
