@@ -151,6 +151,13 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
       description = "With --pack: merge the resolved packages (except the FHIR core package) into a single tarball with this package identity instead of one tarball per package")
   String mergeAs;
 
+  @Option(names = {"--merge-reachable-only"},
+      description = "With --merge-as: merge only the requested packages' resources and what they reference by canonical URL, instead of every resource of the closure. Profiles or extensions that only instances name are not reachable and get dropped")
+  boolean mergeReachableOnly = false;
+
+  /** Ids of the packages asked for directly (-p, --package-file), as opposed to dependencies. */
+  private final Set<String> rootPackageNames = new LinkedHashSet<>();
+
   public static void main(String[] args) {
     System.out.println("FHIR Package Tool starting...");
     if (!hasDebugFlag(args)) {
@@ -466,6 +473,7 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
       }
     }
 
+    allPkgs.forEach(p -> rootPackageNames.add(p.name()));
     if (!skipDependencies) {
       for (int i = 0; i < allPkgs.size(); i++) {
         NpmPackage root = allPkgs.get(i);
@@ -698,6 +706,10 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
     if (mergeAs != null && packDir == null) {
       throw new IllegalArgumentException("--merge-as needs --pack <dir> to say where to write.");
     }
+    if (mergeReachableOnly && mergeAs == null) {
+      throw new IllegalArgumentException(
+          "--merge-reachable-only only applies to a merged package; add --merge-as.");
+    }
     if (packDir == null) {
       return null;
     }
@@ -755,7 +767,8 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
       try {
         MergedPackageWriter writer = new MergedPackageWriter(step, forceSnapshot,
             "fhir-pkg-tool " + BuildVersion.current());
-        result = writer.write(allPkgs, mergeIdentity, core.id(), coreVersion, coreVersion, dir);
+        result = writer.write(allPkgs, mergeIdentity, core.id(), coreVersion, coreVersion,
+            mergeReachableOnly ? Set.copyOf(rootPackageNames) : null, dir);
       } catch (IllegalArgumentException e) {
         System.err.println("Error: " + e.getMessage());
         return 2;
@@ -778,6 +791,11 @@ public class FhirPackageSnapshotTool implements Callable<Integer> {
           dir);
       printPackedPackage(result.written());
       System.out.println("      merged: " + String.join(", ", result.sources()));
+      if (mergeReachableOnly) {
+        System.out.printf(Locale.ROOT,
+            "      only resources reachable from %s: %d resource(s) left out%n",
+            String.join(", ", rootPackageNames), result.notReachable());
+      }
       if (!result.excluded().isEmpty()) {
         System.out.println("      not merged (declared as dependency): "
             + String.join(", ", result.excluded()));

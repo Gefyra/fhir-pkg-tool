@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
  * parser instead of a pattern match.
  */
 public record ResourceInfo(String resourceType, String id, String url, String version,
-                           boolean hasSnapshot) {
+                           String supplements, boolean hasSnapshot) {
 
   private static final ResourceInfo NOT_A_RESOURCE =
-      new ResourceInfo(null, null, null, null, false);
+      new ResourceInfo(null, null, null, null, null, false);
 
   public static ResourceInfo read(byte[] content) {
     JsonObject obj = parseObject(content);
@@ -21,7 +21,7 @@ public record ResourceInfo(String resourceType, String id, String url, String ve
       return NOT_A_RESOURCE;
     }
     return new ResourceInfo(string(obj, "resourceType"), string(obj, "id"), string(obj, "url"),
-        string(obj, "version"), snapshotPresent(obj));
+        string(obj, "version"), string(obj, "supplements"), snapshotPresent(obj));
   }
 
   public boolean isResource() {

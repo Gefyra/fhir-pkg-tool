@@ -200,6 +200,28 @@ class FhirPackageSnapshotToolPackTest {
     noVersion.packDir = tmp.resolve("upload");
     noVersion.mergeAs = "example.bundle";
     assertEquals(2, noVersion.call());
+
+    FhirPackageSnapshotTool reachableWithoutMerge = new FhirPackageSnapshotTool();
+    reachableWithoutMerge.outDir = tmp.resolve("d");
+    reachableWithoutMerge.packDir = tmp.resolve("upload");
+    reachableWithoutMerge.mergeReachableOnly = true;
+    assertEquals(2, reachableWithoutMerge.call());
+  }
+
+  @Test
+  void pack_mergeReachableOnly_leavesOutWhatTheRequestedPackagesDoNotReference(@TempDir Path tmp)
+      throws Exception {
+    // The root's profile derives from core Patient only, so nothing of de.example.base is needed.
+    FhirPackageSnapshotTool tool = tool(tmp, rootPackage(tmp, "de.example.base", "1.0.x"));
+    tool.mergeAs = "example.validation.bundle@1.0.0";
+    tool.mergeReachableOnly = true;
+
+    assertEquals(0, tool.call());
+
+    Map<String, byte[]> entries =
+        PackFixtures.entries(tmp.resolve("upload").resolve("example.validation.bundle-1.0.0.tgz"));
+    assertTrue(entries.containsKey("package/StructureDefinition-DemoPatient.json"));
+    assertFalse(entries.containsKey("package/StructureDefinition-BasePatient.json"));
   }
 
   // --- fixture -----------------------------------------------------------------------------

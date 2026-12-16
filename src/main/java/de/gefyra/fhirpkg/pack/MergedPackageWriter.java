@@ -95,12 +95,14 @@ public final class MergedPackageWriter {
    * @param missingDependencies dependencies of a source package that are not part of the closure
    * @param renamed files that were written under another name because a different resource of
    *     another source package already used the name
+   * @param notReachable resources left out because they are not reachable from the root packages
+   *     (always 0 when everything is merged)
    */
   public record Result(PackedPackage written, List<String> sources, List<String> excluded,
                        List<CanonicalConflict> conflicts,
                        List<CanonicalConflict> differentVersions, List<Duplicate> duplicates,
                        List<String> versionConflicts, List<String> missingDependencies,
-                       List<String> renamed, int skippedNonResources) {
+                       List<String> renamed, int skippedNonResources, int notReachable) {
   }
 
   public MergedPackageWriter(SnapshotStep snapshots, boolean forceSnapshot, String generator) {
@@ -109,15 +111,24 @@ public final class MergedPackageWriter {
     this.generator = generator;
   }
 
+  /** Merges every resource of {@code closure}; see the other overload. */
+  public Result write(List<NpmPackage> closure, MergeIdentity identity, String coreId,
+      String coreVersion, String fhirVersion, Path dir) throws IOException {
+    return write(closure, identity, coreId, coreVersion, fhirVersion, null, dir);
+  }
+
   /**
    * Merges {@code closure} into {@code dir/<name>-<version>.tgz}.
    *
    * @param coreId the FHIR core package, which is declared as dependency instead of merged
    * @param coreVersion the version of {@code coreId} to depend on
    * @param fhirVersion the FHIR version recorded in {@code fhirVersions}
+   * @param reachableFrom when not {@code null}, only the resources of these packages and what is
+   *     reachable from them by canonical reference are merged (see {@link Reachability})
    */
   public Result write(List<NpmPackage> closure, MergeIdentity identity, String coreId,
-      String coreVersion, String fhirVersion, Path dir) throws IOException {
+      String coreVersion, String fhirVersion, Set<String> reachableFrom, Path dir)
+      throws IOException {
     for (NpmPackage p : closure) {
       if (identity.name().equals(p.name())) {
         throw new IllegalArgumentException("--merge-as: '" + identity.name()
@@ -155,6 +166,12 @@ public final class MergedPackageWriter {
 
     int[] skipped = {0};
     List<Candidate> candidates = collect(sources, skipped);
+    int notReachable = 0;
+    if (reachableFrom != null) {
+      List<Candidate> reachable = reachable(candidates, reachableFrom);
+      notReachable = candidates.size() - reachable.size();
+      candidates = reachable;
+    }
 
     // Group by canonical URL, keeping closure order.
     Map<String, List<Candidate>> byUrl = new LinkedHashMap<>();
@@ -188,7 +205,7 @@ public final class MergedPackageWriter {
         .map(p -> p.name() + "#" + p.version()).toList();
     if (!conflicts.isEmpty()) {
       return new Result(null, sourceCoordinates, excluded, conflicts, versions, duplicates,
-          versionConflicts, missing, List.of(), skipped[0]);
+          versionConflicts, missing, List.of(), skipped[0], notReachable);
     }
 
     // Assign file names: the original name unless another kept resource already uses it. The
@@ -214,8 +231,8 @@ public final class MergedPackageWriter {
 
     byte[] packageJson = packageJson(identity, coreId, coreVersion, fhirVersion,
         sourceCoordinates);
-    byte[] manifest = manifest(identity, fhirVersion, sourceCoordinates, excluded, duplicates,
-        versions, versionConflicts, renamed);
+    byte[] manifest = manifest(identity, fhirVersion, sourceCoordinates, reachableFrom, excluded,
+        duplicates, versions, versionConflicts, renamed);
 
     SnapshotPass pass = new SnapshotPass(snapshots, forceSnapshot);
     Path target = dir.resolve(PackedPackage.fileName(identity.name(), identity.version()));
@@ -249,7 +266,7 @@ public final class MergedPackageWriter {
         pass.structureDefinitions, pass.generated, pass.failed,
         List.copyOf(pass.withoutSnapshot), List.of());
     return new Result(written, sourceCoordinates, excluded, conflicts, versions, duplicates,
-        versionConflicts, missing, renamed, skipped[0]);
+        versionConflicts, missing, renamed, skipped[0], notReachable);
   }
 
   /**
@@ -294,6 +311,27 @@ public final class MergedPackageWriter {
           : " (version " + c.info().version() + ")"));
     }
     return out;
+  }
+
+  /** The candidates of the root packages and everything reachable from them, in input order. */
+  private static List<Candidate> reachable(List<Candidate> candidates, Set<String> roots) {
+    Map<Candidate, String> urls = new LinkedHashMap<>();
+    candidates.forEach(c -> urls.put(c, c.info().url()));
+    Reachability<Candidate> graph = new Reachability<>(urls, c -> {
+      try {
+        return ResourceInfo.parseObject(read(c));
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+    });
+    for (Candidate c : candidates) {
+      if (c.info().supplements() != null) {
+        graph.addSupplement(c, c.info().supplements());
+      }
+    }
+    Set<Candidate> reached = graph.from(candidates.stream()
+        .filter(c -> roots.contains(c.source().name())).toList());
+    return candidates.stream().filter(reached::contains).toList();
   }
 
   /** Every JSON resource in the {@code package/} folder of each source, in closure order. */
@@ -345,13 +383,19 @@ public final class MergedPackageWriter {
   }
 
   private byte[] manifest(MergeIdentity identity, String fhirVersion, List<String> sources,
-      List<String> excluded, List<Duplicate> duplicates, List<CanonicalConflict> versions,
+      Set<String> reachableFrom, List<String> excluded, List<Duplicate> duplicates, List<CanonicalConflict> versions,
       List<String> versionConflicts, List<String> renamed) {
     JsonObject root = new JsonObject();
     root.addProperty("package", identity.coordinate());
     root.addProperty("fhirVersion", fhirVersion);
     root.addProperty("generator", generator);
     root.add("mergedPackages", strings(sources));
+    if (reachableFrom == null) {
+      root.addProperty("scope", "all");
+    } else {
+      root.addProperty("scope", "reachable");
+      root.add("roots", strings(new ArrayList<>(new java.util.TreeSet<>(reachableFrom))));
+    }
     root.add("notMerged", strings(excluded));
     JsonArray dups = new JsonArray();
     for (Duplicate d : duplicates) {
