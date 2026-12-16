@@ -25,7 +25,13 @@ A small CLI tool that downloads FHIR NPM packages from the registry, resolves re
   - [Only root packages](#only-root-packages)
   - [Local profiles from a folder](#local-profiles-from-a-folder)
   - [Reinstall a republished package](#reinstall-a-republished-package)
+  - [Upload-ready tarballs for offline validation](#upload-ready-tarballs-for-offline-validation)
 - [Output Layout](#output-layout)
+- [Pack Output](#pack-output)
+  - [One tarball per package](#one-tarball-per-package)
+  - [One merged package](#one-merged-package)
+  - [Only what the requested packages reference](#only-what-the-requested-packages-reference)
+  - [Checks and exit codes](#checks-and-exit-codes)
 - [Use in a GitHub Actions pipeline](#use-in-a-github-actions-pipeline)
   - [Action inputs](#action-inputs)
   - [Notes for CI](#notes-for-ci)
@@ -48,6 +54,7 @@ A small CLI tool that downloads FHIR NPM packages from the registry, resolves re
 - If the same package ID is provided multiple times with different versions, the newest SemVer is selected
 - Output layout: one subfolder per package in `--out`, named `<packageId>#<version>` (e.g. `hl7.fhir.us.core#6.1.0`). The complete package is copied there; only `StructureDefinition` JSON files are parsed and (re)written with snapshots.
 - Local profiles folder via `--profiles-dir` (recursively loads JSON `StructureDefinition`s and writes snapshots under `--out/local`)
+- Upload-ready package tarballs via `--pack`, for consumers that load packages from local files without network access: one `.tgz` per package with snapshots and exact dependency versions, or with `--merge-as` one merged package under an identity of its own
 
 ## Install
 
@@ -166,12 +173,150 @@ Notes:
 - For `-p`, the cached copy is deleted before the package is fetched again — if that download fails, the package stays uninstalled until the next successful run. `--package-file` has no such risk, the tarball is local.
 - Not to be confused with `--force-snapshot`, which regenerates snapshots for packages that are already installed.
 
+### Upload-ready tarballs for offline validation
+```bash
+# One <id>-<version>.tgz per package of the resolved dependency tree
+java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload
+
+# One merged package with an identity of its own
+java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload \
+  --merge-as example.ips.validation@1.0.0
+```
+The tarballs can be handed to a tool that runs without network access, e.g.
+`java -jar validator_cli.jar -ig ./upload/hl7.fhir.uv.ips-1.1.0.tgz -ig ./upload/hl7.terminology.r4-5.0.0.tgz ...`.
+See [Pack Output](#pack-output) for what they contain and which checks a run makes.
+
 ## Output Layout
 
 - For each loaded package, a directory `--out/<packageId>#<version>/` is created and the contents of the package are copied into it (`package/`, `example/`, `other/`, etc.).
 - Only `StructureDefinition` JSON files are parsed and, if needed, replaced by a version containing a `snapshot` element in `package/`.
 - Without `--overwrite`, existing files are never overwritten — with one exception: StructureDefinitions whose snapshot was regenerated (because none existed or because `--force-snapshot` is set) are always updated. With `--overwrite`, unchanged files are overwritten as well.
 - With `--profiles-dir`, only local files are written to `--out/local` (packages are neither copied nor snapshotted). The original directory structure is mirrored. A base package (e.g. `hl7.fhir.r4.core`) should be given via `-p` so that base definitions and bindings can be resolved.
+- With `--pack`, no package folders are written; see below.
+
+## Pack Output
+
+`--pack <dir>` writes the resolved packages as FHIR NPM package tarballs instead of package
+folders. It is meant for environments without network access, where a tool such as the HL7
+validator loads packages from local files (`-ig file.tgz`) and reads snapshots straight from them.
+Such a consumer has three requirements that published packages often do not meet:
+
+- **Every StructureDefinition needs a snapshot.** Analyses that work on snapshots (e.g. which
+  elements are Must Support) silently skip a profile that only has a differential.
+- **Dependencies must name exact versions.** A package loaded from a file only satisfies a
+  dependency on exactly its version. A wildcard such as `4.0.x`, `latest` or `current` sends the
+  consumer to the registry, which fails offline.
+- **Package identity matters.** Consumers keep track of which `<id>#<version>` a definition came
+  from, so the identity of a package must survive.
+
+`-o/--out` keeps its meaning as the package cache, and dependency resolution, snapshot generation
+and all other options work as without `--pack`. `--pack` cannot be combined with `--profiles-dir`.
+Existing files in `<dir>` with the same name are replaced; a tarball is written to a temporary
+file first, so an aborted run never leaves a truncated one behind. The run ends with a summary
+listing each written file with its `<id>#<version>`, size and SHA-256.
+
+### One tarball per package
+
+```bash
+java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload
+```
+
+For every package of the resolved dependency tree, `<dir>/<id>-<version>.tgz` is written. Each one
+is the complete original package under its original identity — all folders, all files — with three
+differences:
+
+- every StructureDefinition in `package/` carries a snapshot (generated as described above);
+- in `package.json`, each dependency version is replaced by the version that is part of the
+  output, e.g. `"example.base": "4.0.x"` becomes `"4.0.3"`. Nothing else in
+  `package.json` changes, and when no dependency needs rewriting the file stays byte for byte as it
+  was;
+- each folder's `.index.json` is rebuilt from the written files, so it cannot disagree with them.
+  Index databases the package cache creates (`.index.db`) are not included.
+
+One more change can occur: a file whose name contains `..` is renamed, with a warning. The HL7
+package reader refuses a whole tarball with such an entry ("Entry with an illegal name"), although
+the package cache accepts it, so published packages with names like
+`...-implementationguide-1.x..json` exist. Every run of dots is collapsed into one
+(`1.x..json` becomes `1.x.json`, numbered if that name is taken); the rebuilt `.index.json` names
+the new file. The same applies to the merged package.
+
+The tarballs are reproducible: entries are written in a fixed order with a fixed timestamp
+(the one `npm pack` uses), mode `0644` and no owner, so the same input gives the same bytes. Across
+platforms the uncompressed archive is identical; the compressed bytes depend on the zlib of the
+Java runtime.
+
+**One version per package id.** Like without `--pack`, the first version of a package id that the
+dependency resolution meets is the one that is loaded. When another package declares a different
+version of it, the run prints a warning, and that package's `package.json` names the version that
+is in the output, because that is the version its snapshots were generated against and the only
+one a consumer can resolve offline. For example:
+
+```text
+Warning: 1 package version(s) differ from what was declared; the output contains one version per package id:
+  - hl7.fhir.uv.subscriptions-backport.r4#1.1.0: dependency hl7.fhir.r4.core 4.0.0 -> 4.0.1 (declared version is not the one in the output)
+```
+
+### One merged package
+
+```bash
+java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload \
+  --merge-as example.ips.validation@1.0.0
+```
+
+`--merge-as <name>@<version>` writes a single `<dir>/<name>-<version>.tgz` instead: the resources
+of the `package/` folder of every package in the dependency tree except the FHIR core package,
+with a snapshot in every StructureDefinition. The identity has to be given explicitly and must not
+be the id of one of the merged packages; a merged package is a new package, and reusing a source
+id would claim content it does not have.
+
+- `package.json` declares the FHIR core package as its only dependency.
+- `package/other/merged-packages.json` lists the merged packages (`<id>#<version>`) and records
+  every decision the merge made (see below). The `description` in `package.json` names them, too.
+- Canonical references are copied as they are. Nothing is pinned to a version and nothing is
+  rewritten, so slicing and profile matching work exactly as with the source packages.
+- Example, openapi and other folders of the source packages are not merged.
+
+The same canonical URL in more than one source package is handled like this:
+
+| Situation | Result |
+| --------- | ------ |
+| Copies equal apart from snapshot, narrative (`text`) and `meta` | Written once (the first in dependency order), reported |
+| Copies with different `version` values | All written, warning. The dependency tree as a whole already contains each of them, and consumers tell them apart by version exactly as with the source packages |
+| Different content under the same version (or without one) | Error, exit code 8, nothing written. No consumer can tell such copies apart |
+| Copies within one source package | Kept as they are; the source package already contains them |
+
+A file name that two different resources share is written once under its own name and once as
+`<sourceId>-<fileName>`; the manifest lists such renames.
+
+### Only what the requested packages reference
+
+```bash
+java -jar target/fhir-pkg-tool.jar -p hl7.fhir.uv.ips@1.1.0 --pack ./upload \
+  --merge-as example.ips.validation@1.0.0 --merge-reachable-only
+```
+
+`--merge-reachable-only` merges only the resources of the requested packages (`-p`,
+`--package-file`) and the resources they reach by canonical reference: base definitions, type
+profiles and target profiles, extension definitions, bound value sets, the code systems and value
+sets those include, and supplements of included code systems. A resource counts as reachable when
+its canonical URL occurs anywhere in a reachable resource, which errs on the side of keeping too
+much rather than too little.
+
+**What instances will claim cannot be derived from the definitions.** A profile that instances
+only name in `meta.profile`, or an extension that only instances use, is not reachable from the
+requested packages and is left out; validating such instances against the merged package then
+fails. That is why the default merges everything.
+
+### Checks and exit codes
+
+- A StructureDefinition that ends up in a tarball without a snapshot fails the run with exit
+  code 6, as any failed snapshot does. The tarball is still written, and the summary lists every
+  affected file. `--ignore-snapshot-errors` turns this into a warning.
+- A dependency that a written package declares but that is not part of the output (it could not
+  be loaded, or it is a package id the tool deliberately skips) fails the run with exit code 7,
+  since a consumer without network access cannot resolve it. With `--skip-deps`, which leaves out
+  dependencies on purpose, it is a warning.
+- A merge conflict (see above) fails the run with exit code 8 before anything is written.
 
 ## Use in a GitHub Actions pipeline
 
@@ -334,6 +479,9 @@ The full option list, what the exit codes mean, and the two mechanisms that are 
 - `--pretty`: Pretty-print JSON output for rewritten StructureDefinitions. Enabled by default; there is no flag to turn it off.
 - `--force-snapshot`: Always regenerate snapshots even if a snapshot exists.
 - `--profiles-dir`: Directory containing local `StructureDefinition` JSON files (processed recursively, written under `--out/local`). When set, package contents are not written.
+- `--pack <dir>`: Write the resolved packages as upload-ready tarballs into `<dir>` instead of package folders: one `<id>-<version>.tgz` per package, every StructureDefinition with a snapshot, dependency versions pinned to the versions resolved in this run. See [Pack Output](#pack-output).
+- `--merge-as <name>@<version>`: With `--pack`, merge the resolved packages (except the FHIR core package) into a single tarball with this package identity.
+- `--merge-reachable-only`: With `--merge-as`, merge only the requested packages' resources and what they reference by canonical URL. See [Only what the requested packages reference](#only-what-the-requested-packages-reference) for what that leaves out.
 - `--debug`: Print stack traces for execution errors and keep the library log output (which is otherwise reduced to `error`).
 - `-h, --help`, `-V, --version`: Standard picocli options. `--version` reports the release the binary was built from.
 
@@ -343,11 +491,13 @@ The full option list, what the exit codes mean, and the two mechanisms that are 
 | ---- | ------- |
 | 0 | Success (also when snapshots failed but `--ignore-snapshot-errors` is set) |
 | 1 | Unexpected error during execution (use `--debug` for the stack trace) |
-| 2 | No packages specified at all |
+| 2 | No packages specified at all, or an invalid combination of options (e.g. `--merge-as` without `--pack`, or a merge identity that is the id of a merged package) |
 | 3 | No package could be loaded |
 | 4 | Cache metadata (`packages.ini`) missing a readable/supported `[cache] version` |
 | 5 | `*.lock` files in the cache (see [Lock files](#lock-files)) or lock repair failed |
-| 6 | At least one snapshot could not be generated |
+| 6 | At least one snapshot could not be generated; with `--pack` also: a StructureDefinition was written without a snapshot |
+| 7 | `--pack`: a written package declares a dependency that is not part of the output (a warning with `--skip-deps`) |
+| 8 | `--merge-as`: the same canonical URL with different content under the same version in two packages; nothing was written |
 
 ### Version Handling
 

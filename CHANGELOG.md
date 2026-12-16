@@ -7,6 +7,29 @@ All notable changes to this project are documented here. The format follows
 The section for a version is what the release workflow publishes as the release notes, so every
 release needs an entry here before it is tagged.
 
+## [Unreleased]
+
+### Added
+
+- `--pack <dir>` writes the resolved packages as upload-ready tarballs instead of package folders,
+  for consumers that load packages from local files without network access (e.g. the HL7
+  validator with `-ig file.tgz`). Each package becomes `<id>-<version>.tgz`: the complete original
+  package under its original identity, with a snapshot in every StructureDefinition and the
+  dependency versions in `package.json` pinned to the versions resolved in the run (`4.0.x`
+  becomes `4.0.3`). The tarballs are reproducible, and the run lists each file with its SHA-256.
+- `--merge-as <name>@<version>` merges the resolved packages into one package under an identity
+  of its own, depending only on the FHIR core package, with the merged packages recorded in
+  `package/other/merged-packages.json`. The same canonical URL with different content under the
+  same version in two packages fails the run (exit code 8) instead of silently picking one.
+- `--merge-reachable-only` restricts a merged package to the requested packages and what they
+  reference by canonical URL.
+- With `--pack`, a StructureDefinition written without a snapshot fails the run (exit code 6), a
+  declared dependency that is not part of the output fails it with exit code 7, and a package id
+  that the dependency tree asks for in another version than the one loaded is reported as a
+  warning (it used to be skipped silently).
+- With `--pack`, a file whose name contains `..` is renamed (with a warning), because the HL7
+  package reader refuses a tarball with such an entry although the package cache accepts it.
+
 ## [0.5.1] - 2026-11-13
 
 ### Fixed
